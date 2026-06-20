@@ -15,9 +15,9 @@ import asyncio
 import json
 import sys
 import os
+import re
 import traceback
 from typing import Any, Dict, List, Optional
-
 import requests
 
 
@@ -195,34 +195,78 @@ async def call_llm_api(messages: List[Dict[str, str]], timeout: int = 60) -> str
 	return json.dumps(content, ensure_ascii=False, indent=2)
 
 
+# -----------------------------
+# URL 提取 / 规范化
+# -----------------------------
+
+# 严格匹配 http/https 完整链接, 不匹配 www./裸域名, 避免把"网页"等词误判
+_URL_PATTERN = re.compile(
+	r'https?://[A-Za-z0-9][A-Za-z0-9\-._~:/?#@!$&\'()*+;=%]*',
+	re.IGNORECASE,
+)
+# 提取后需要剥离的尾部常见标点 (中英文)
+_TRAILING_PUNCT = ".,;:!?'\")}]，,。;;！!？)」』"
+
+
+def extract_user_urls(text: str) -> List[str]:
+	"""从用户输入中提取所有完整 http/https 链接 (去重保序, 清理尾部标点)。"""
+	if not text:
+		return []
+	seen = set()
+	result: List[str] = []
+	for url in _URL_PATTERN.findall(text):
+		# 清理尾部中英文标点 (如 "https://example.com,", "https://example.com。")
+		while url and url[-1] in _TRAILING_PUNCT:
+			url = url[:-1]
+		if not url:
+			continue
+		key = url.lower()
+		if key in seen:
+			continue
+		seen.add(key)
+		result.append(url)
+	return result
+
+
 def choose_tools(user_input: str) -> List[Dict[str, Any]]:
-	"""根据用户输入意图自动决定调用哪些工具。"""
+	"""根据用户输入意图严格分层决定调用哪些工具。
+
+	规则:
+	  1. 提取到有效 http(s) URL:
+	     - 仅返回 fetch_web_content 调用, 禁止同时调用 read_local_file
+	     - 如果同时出现本地文档关键词, 才额外追加 read_local_file (URL 必须是用户输入的)
+	  2. 无 URL, 但包含"文档/本地文件/笔记"等关键词: 仅调用 read_local_file
+	  3. 既无 URL 又无本地关键词: 兜底调用 read_local_file
+	  4. 禁止硬编码百度, URL 必须来自用户输入
+	"""
 	text = user_input.strip()
 	lower = text.lower()
+	urls = extract_user_urls(text)
+	local_keywords = ["文档", "文件", "本地", "笔记", "资料"]
+	wants_local = any(kw in lower for kw in local_keywords)
 	selected: List[Dict[str, Any]] = []
-	needs_web = any(keyword in lower for keyword in ["网页", "链接", "网址", "url", "http", "https", "百度", "搜索", "新闻", "文章"])
-	needs_local = any(keyword in lower for keyword in ["文档", "文件", "本地", "笔记", "资料", "内容", "阅读", "总结"])
 
-	if needs_web:
-		selected.append({"tool": "read_local_file", "params": {"file_path": "./test_note.md"}})
-		found_url = None
-		for token in text.split():
-			if token.startswith("http://") or token.startswith("https://"):
-				found_url = token
-				break
-		if not found_url:
-			if any(x in lower for x in ["百度", "搜索", "网页", "网址", "链接", "新闻", "文章"]):
-				found_url = "https://www.baidu.com"
-			else:
-				found_url = "https://www.runoob.com/python3/python3-tutorial.html"
-		selected.append({"tool": "fetch_web_content", "params": {"url": found_url}})
+	if urls:
+		# 规则 1: 提取到有效 URL, 优先调用 fetch_web_content, 参数必须是用户输入的 URL
+		for u in urls:
+			selected.append({
+				"tool": "fetch_web_content",
+				"params": {"url": u},
+			})
+		# 仅当用户同时提到本地关键词, 才追加 read_local_file 作为补充
+		if wants_local:
+			selected.append({
+				"tool": "read_local_file",
+				"params": {"file_path": "./test_note.md"},
+			})
+		return selected
 
-	if needs_local and not needs_web:
-		selected.append({"tool": "read_local_file", "params": {"file_path": "./test_note.md"}})
-
-	if not selected:
-		selected.append({"tool": "read_local_file", "params": {"file_path": "./test_note.md"}})
-
+	# 规则 2/3: 无 URL
+	if wants_local or not selected:
+		selected.append({
+			"tool": "read_local_file",
+			"params": {"file_path": "./test_note.md"},
+		})
 	return selected
 
 
@@ -231,8 +275,13 @@ async def build_review_memo(system_prompt: str, user_input: str, tool_texts: Lis
 
 	三段结构:
 		1. 用户需求
-		2. 本地文档原文与工具返回原始资料（raw_text 完整放入）
-		3. 输出要求
+		2. 本地文档原文与工具返回原始资料（raw_text 完整放入, 网页优先, 本地补充）
+		3. 输出要求 (含资料来源标注规则)
+
+	数据源优先级:
+		- 有网页内容时, 以网页资料为核心, 本地仅作补充
+		- 无网页或网页无效 (含"无有效复习资料"提示) 时, 标注"网页未获取有效学习资料"
+		- 任何情况下都必须在备忘录开头标注资料来源
 	"""
 	if not tool_texts:
 		raise RuntimeError("没有可供总结的工具返回内容")
@@ -242,12 +291,37 @@ async def build_review_memo(system_prompt: str, user_input: str, tool_texts: Lis
 	if not cleaned:
 		raise RuntimeError("工具返回内容均为空, 无法生成备忘录")
 
+	# 区分数据源: 网页内容 vs 本地文档
+	web_items = [item for item in cleaned if item[0] == "网页内容"]
+	local_items = [item for item in cleaned if item[0] == "本地文档"]
+	has_valid_web = False
+	for _label, text in web_items:
+		# 工具侧会把"无有效复习资料"作为固定提示返回, 命中即视为无效
+		if "无有效复习资料" in text or "未能提取到正文" in text or "请求超时" in text or "404" in text[:20] or "HTTP 错误" in text:
+			continue
+		has_valid_web = True
+		break
+
+	# 网页放前面 (核心), 本地放后面 (补充)
+	ordered = web_items + local_items
 	material_blocks = []
-	for idx, (label, text) in enumerate(cleaned, start=1):
+	for idx, (label, text) in enumerate(ordered, start=1):
 		material_blocks.append(
 			f"--- 资料 {idx} ({label}) ---\n{text}\n--- 资料 {idx} END ---"
 		)
 	combined_material = "\n\n".join(material_blocks)
+
+	# 资料来源标注
+	if has_valid_web and local_items:
+		source_note = "资料来源：网页资料(主) + 本地文档(补充)"
+	elif has_valid_web:
+		source_note = "资料来源：网页资料"
+	elif web_items and local_items:
+		source_note = "资料来源：网页未获取有效学习资料，仅使用本地文档总结"
+	elif web_items:
+		source_note = "资料来源：网页未获取有效学习资料，无本地文档可用"
+	else:
+		source_note = "资料来源：本地文档"
 
 	user_need = (
 		f"【第一段：用户需求】\n"
@@ -257,6 +331,7 @@ async def build_review_memo(system_prompt: str, user_input: str, tool_texts: Lis
 
 	material_section = (
 		f"【第二段：本地文档原文与工具返回原始资料（raw_text 完整原文）】\n"
+		f"{source_note}\n"
 		f"以下内容必须被完整阅读、不可丢弃、不可概括后忽略：\n\n"
 		f"{combined_material}"
 	)
@@ -264,17 +339,18 @@ async def build_review_memo(system_prompt: str, user_input: str, tool_texts: Lis
 	output_requirements = (
 		"【第三段：输出要求】\n"
 		"1. 你必须严格基于【第二段】中的原始资料进行总结，禁止只根据【第一段】用户提问作答；\n"
-		"2. 完整阅读并吸收【第二段】中的所有资料（包括 test_note.md 等本地文档的全部知识点），不得裁剪、不得遗漏；\n"
-		"3. 在此基础上结合【第一段】的用户需求生成一份精简分层复习备忘录；\n"
-		"4. 先给出核心结论或主题；\n"
-		"5. 再按层级展开要点，删除重复和冗余内容；\n"
-		"6. 保留最关键的考点、定义、结论和易混点；\n"
-		"7. 使用简洁的中文列表或标题结构；\n"
-		"8. 如果【第二段】资料与【第一段】需求无关，以【第二段】资料为准进行总结。"
+		"2. 完整阅读并吸收【第二段】中的所有资料，不得裁剪、不得遗漏；\n"
+		"3. 资料优先级: 网页资料 > 本地文档。优先以网页资料为核心提炼考点，本地文档仅作补充；\n"
+		"4. 如果【第二段】中包含\"无有效复习资料\"或\"未能提取到正文\"等提示, 说明网页无效, 必须在备忘录开头明确标注:「网页未获取有效学习资料，仅使用本地文档总结」；\n"
+		"5. 必须在备忘录最开头标注【资料来源】, 严格按第二段给出的 source_note 原文照抄；\n"
+		"6. 先给出核心结论或主题；\n"
+		"7. 再按层级展开要点，删除重复和冗余内容；\n"
+		"8. 保留最关键的考点、定义、结论和易混点；\n"
+		"9. 使用简洁的中文列表或标题结构；\n"
+		"10. 禁止输出工具调用 JSON / 工具名 / 函数签名, 拿到资料后直接提炼考点输出最终备忘录；\n"
+		"11. 如果【第二段】资料与【第一段】需求无关，以【第二段】资料为准进行总结。"
 	)
-
 	user_content = "\n\n".join([user_need, material_section, output_requirements])
-
 	messages = [
 		{"role": "system", "content": system_prompt or "你是一个擅长总结和复习的助手。"},
 		{

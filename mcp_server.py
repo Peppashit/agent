@@ -139,7 +139,6 @@ async def fetch_web_content(params: Dict[str, Any]) -> Dict[str, Any]:
 		parsed = FetchWebContentParams(**params)
 	except ValidationError as e:
 		return make_text_content(f"参数校验错误: {e}")
-
 	url = parsed.url
 	headers = {
 		"User-Agent": (
@@ -153,12 +152,10 @@ async def fetch_web_content(params: Dict[str, Any]) -> Dict[str, Any]:
 		return make_text_content(f"请求超时: {url}")
 	except requests.RequestException as e:
 		return make_text_content(f"请求错误: {repr(e)}")
-
 	if resp.status_code == 404:
 		return make_text_content(f"404 未找到: {url}")
 	if resp.status_code >= 400:
 		return make_text_content(f"HTTP 错误 {resp.status_code} for {url}")
-
 	# 尝试自动识别编码
 	try:
 		encoding = resp.encoding if resp.encoding and resp.encoding != 'ISO-8859-1' else None
@@ -171,49 +168,100 @@ async def fetch_web_content(params: Dict[str, Any]) -> Dict[str, Any]:
 			text = resp.text
 		except Exception as e:
 			return make_text_content(f"解码网页失败: {repr(e)}")
-
 	try:
 		soup = BeautifulSoup(text, "html.parser")
 
-		# 移除常见不需要的标签
-		for s in soup(["script", "style", "header", "footer", "nav", "iframe", "noscript"]):
+		# 1) 移除明显无关的标签 (脚本/样式/导航/页眉页脚/广告/侧栏等)
+		for s in soup([
+			"script", "style", "header", "footer", "nav", "iframe", "noscript",
+			"aside", "form", "button", "svg",
+		]):
 			s.decompose()
 
-		# 收集所有 <p> 标签文本，过滤掉太短或明显广告的段落
-		paragraphs = []
-		for p in soup.find_all("p"):
-			# 跳过在广告类或导航类中的片段
-			skip = False
-			for anc in p.parents:
-				cname = anc.get("class")
-				if cname and any("nav" in str(c).lower() or "ad" in str(c).lower() for c in cname):
-					skip = True
-					break
-			if skip:
-				continue
+		# 2) 按 class/id 命中"导航/热搜/广告/侧栏"的容器直接移除子树
+		_noisy_keywords = (
+			"nav", "menu", "sidebar", "side-bar", "breadcrumb",
+			"ad", "ads", "advert", "advertisement", "banner", "promo",
+			"hot", "trending", "recommend", "popular", "headline",
+			"footer", "header", "toolbar", "tool-bar", "share", "social",
+			"comment", "comments", "related", "tag", "tags",
+		)
+		for tag in soup.find_all(True):
+			cls = " ".join(tag.get("class") or []) if tag.get("class") else ""
+			_id = tag.get("id") or ""
+			combined = (cls + " " + _id).lower()
+			if combined and any(k in combined for k in _noisy_keywords):
+				# 只对容器类标签移除, 防止误删正文
+				if tag.name in ("div", "section", "aside", "ul", "ol", "nav", "header", "footer"):
+					try:
+						tag.decompose()
+					except Exception:
+						pass
 
-			txt = p.get_text(separator=" ", strip=True)
-			if not txt:
-				continue
-			if len(txt) < 30:
-				# 太短的段落通常是版权、时间、作者等，跳过
-				continue
-			# 进一步过滤包含明显广告词的段落
-			low = txt.lower()
-			if any(x in low for x in ["广告", "subscribe", "follow", "点击", "链接", "购买"]):
-				continue
-			paragraphs.append(txt)
+		# 3) 收集正文段落: 优先 <article> / <main>, 否则回退到 <p>
+		paragraphs: List[str] = []
+		main_blocks = soup.find_all(["article", "main"])
+		if main_blocks:
+			for block in main_blocks:
+				for p in block.find_all(["p", "li", "h1", "h2", "h3", "h4"]):
+					txt = p.get_text(separator=" ", strip=True)
+					if not txt:
+						continue
+					if len(txt) < 20:
+						# 正文里的短句/小标题也保留, 阈值放宽
+						if p.name in ("h1", "h2", "h3", "h4") and txt:
+							paragraphs.append(txt)
+						continue
+					low = txt.lower()
+					if any(x in low for x in [
+						"广告", "subscribe", "follow us", "点击收藏", "扫码",
+						"购买", "立即下载", "联系我们",
+					]):
+						continue
+					paragraphs.append(txt)
+
+		if not paragraphs:
+			for p in soup.find_all("p"):
+				# 跳过在广告类或导航类中的片段
+				skip = False
+				for anc in p.parents:
+					cname = anc.get("class")
+					if cname and any("nav" in str(c).lower() or "ad" in str(c).lower() for c in cname):
+						skip = True
+						break
+				if skip:
+					continue
+				txt = p.get_text(separator=" ", strip=True)
+				if not txt:
+					continue
+				if len(txt) < 30:
+					# 太短的段落通常是版权、时间、作者等，跳过
+					continue
+				# 进一步过滤包含明显广告词的段落
+				low = txt.lower()
+				if any(x in low for x in ["广告", "subscribe", "follow", "点击", "链接", "购买"]):
+					continue
+				paragraphs.append(txt)
 
 		if not paragraphs:
 			# 退化方案：取 body 的纯文本
 			body = soup.body
 			if body:
 				body_text = body.get_text(separator="\n", strip=True)
-				return make_text_content(body_text[:10000])
 			else:
-				return make_text_content("未能提取到正文内容")
+				body_text = ""
+			body_text = body_text.strip()
+			if len(body_text) < 300:
+				return make_text_content(
+					f"该网页无有效复习资料，请更换学习链接（页面正文仅 {len(body_text)} 字）"
+				)
+			return make_text_content(body_text[:10000])
 
-		joined = "\n\n".join(paragraphs)
+		joined = "\n\n".join(paragraphs).strip()
+		if len(joined) < 300:
+			return make_text_content(
+				f"该网页无有效复习资料，请更换学习链接（过滤后正文仅 {len(joined)} 字）"
+			)
 		return make_text_content(joined)
 	except Exception as e:
 		return make_text_content(f"解析网页正文失败: {repr(e)}\n{traceback.format_exc()}")
