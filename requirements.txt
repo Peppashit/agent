@@ -1,0 +1,5 @@
+# MCP本地agent所需全部依赖，包含stdio通信、网页爬虫、参数校验
+mcp
+requests
+beautifulsoup4
+pydantic
